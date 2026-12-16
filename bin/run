@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run the native editor with an isolated development profile.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+case "${1-}" in
+  skill|ai|--ai|-h|--help|--version) exec "${OMAIMAGE_BINARY:-$ROOT/build/core/omaimage}" "$@" ;;
+esac
+# Retain these overrides for development profiles.
+export GIMP3_DIRECTORY="${OMAIMAGE_GIMP_DIR:-$ROOT/build/gimpdir}"
+mkdir -p "$GIMP3_DIRECTORY"
+GIMP3_DIRECTORY="$(cd "$GIMP3_DIRECTORY" && pwd)"
+export GIMP3_CACHEDIR="${OMAIMAGE_CACHE_DIR:-$GIMP3_DIRECTORY/cache}"
+# Allow the user to select another local executable.
+exec "${OMAIMAGE_BINARY:-$ROOT/build/core/omaimage}" "$@"

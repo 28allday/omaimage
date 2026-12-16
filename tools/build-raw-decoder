@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# A system LibRaw can accept all our other camera formats but lack X3F.
+# Keep this build private, including its SONAME and matching headers.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/tools/dev-linker.sh"
+source_tar="$root/third_party/libraw/LibRaw-0.22.3-library.tar.gz"
+sha=16c3f8943c9f5856006d5687b94161328531436166a141bdd5ea01ebb60c1e17
+printf '%s  %s\n' "$sha" "$source_tar" | sha256sum --check --status || {
+    echo "LibRaw source archive failed verification" >&2
+    exit 1
+}
+key=$( { sha256sum < "$0"; g++ --version; echo "${oma_link_flags[*]}"; pkg-config --modversion libjpeg zlib lcms2; } | sha256sum)
+work="$root/build/libraw/${key:0:16}"
+out="$root/build/core/raw"
+mkdir -p "$work/build" "$out"
+cd "$work/build"
+if [[ ! -f Makefile ]]; then
+    mkdir -p ../src
+    tar -xzf "$source_tar" --strip-components=1 -C ../src
+    CPPFLAGS=-DUSE_X3FTOOLS CFLAGS='-O2 -pipe -fPIC' CXXFLAGS='-O2 -pipe -fPIC' \
+        LDFLAGS="${oma_link_flags[*]}" ../src/configure --disable-static --enable-shared \
+        --disable-examples --enable-openmp --enable-lcms >configure.log
+fi
+make -j"$1" lib/libraw_r.la \
+    'lib_libraw_r_la_LDFLAGS=-no-undefined -version-info 25:0:0 -release omaimage' >build.log
+library=libraw_r-omaimage.so.25
+if ! cmp -s "lib/.libs/$library" "$out/$library"; then
+    temp=$(mktemp "$out/.raw-XXXXXXXX")
+    install -m755 "lib/.libs/$library" "$temp"
+    mv -f "$temp" "$out/$library"
+fi
+printf '%s\n' "$work/src"

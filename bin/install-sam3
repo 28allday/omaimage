@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Install the optional SAM 3 runtime separately from the native editor."""
+import argparse
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FILES = ROOT / "share/omaimage/sam3"
+if not FILES.is_dir():
+    FILES = ROOT / "src/core/worker"
+    LOCKS = ROOT / "tools"
+else:
+    LOCKS = FILES
+BACKENDS = {"nvidia": "cu130", "amd": "rocm6.4", "intel": "xpu", "cpu": "cpu"}
+MANIFEST = FILES / "sam3.json"
+DATA = Path(os.environ.get("XDG_DATA_HOME", ""))
+DEFAULT = (DATA if DATA.is_absolute() else Path.home() / ".local/share") / "omaimage/models/sam3"
+JSON_OUTPUT = False
+RUNTIME_LABELS = {"nvidia": "NVIDIA CUDA", "intel": "Intel XPU", "amd": "AMD ROCm", "cpu": "CPU"}
+# Approximate disk footprint including the 3.44 GB checkpoint, excluding cache.
+INSTALL_GIB = {"nvidia": 8, "intel": 10, "amd": 19, "cpu": 5}
+
+
+class SetupError(Exception):
+    """A user-facing error with no credentials or subprocess diagnostics."""
+
+
+def report(message):
+    print(json.dumps({"progress": message}) if JSON_OUTPUT else message, flush=True)
+
+
+def token_file():
+    cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+    home = Path(os.getenv("HF_HOME") or cache / "huggingface")
+    return Path(os.getenv("HF_TOKEN_PATH") or home / "token").expanduser()
+
+
+def saved_login():
+    try:
+        path = token_file()
+        return bool(os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or
+                    (path.is_file() and 0 < path.stat().st_size <= 4096))
+    except OSError:
+        return False
+
+
+def confirm_access(provided):
+    # Check approval before fetching Python, torch or any model data. Do
+    # not follow redirects with a credential or modify the user's HF login.
+    token = provided or os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+    if not token and saved_login():
+        try:
+            token = token_file().read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            pass
+    if not token:
+        raise SetupError("Sign in on the SAM 3 page, request access and paste a read token.")
+    if len(token) > 4096 or not token.isascii() or not token.replace("_", "").replace("-", "").isalnum():
+        raise SetupError("Paste a read token without spaces.")
+    report("Checking SAM 3 access with huggingface.co…")
+    client = http.client.HTTPSConnection("huggingface.co", timeout=25)
+    try:
+        client.request("GET", "/api/models/facebook/sam3/auth-check", headers={"Authorization": "Bearer " + token})
+        response = client.getresponse()
+        if response.status == 200:
+            return token
+        if response.status == 403 or response.getheader("X-Error-Code") == "GatedRepo":
+            raise SetupError("Open SAM 3 on huggingface.co and accept the terms. If approval is pending, return later. "
+                             "Your token also needs read access to facebook/sam3.")
+        if response.status == 401:
+            raise SetupError("huggingface.co did not accept this login. Check the read token and your SAM 3 access.")
+    except (OSError, http.client.HTTPException):
+        raise SetupError("Could not reach huggingface.co. Check your connection and try again.") from None
+    finally:
+        client.close()
+    raise SetupError("huggingface.co could not confirm access. Try again later.")
+
+
+def inventory(target, backend):
+    state = "missing"
+    if target.exists() or target.is_symlink():
+        state = "incomplete"
+        manifest = target / "sam3.json"
+        weights = target / "weights"
+        if (not target.is_symlink() and not target.stat().st_mode & 0o002
+                and not weights.is_symlink() and manifest.is_file()
+                and manifest.read_bytes() == MANIFEST.read_bytes()
+                and os.access(target / "venv/bin/python", os.X_OK)):
+            expected = json.loads(MANIFEST.read_text())["files"]
+            if all(not (weights / name).is_symlink() and (weights / name).is_file()
+                   and (weights / name).stat().st_size == spec["bytes"] for name, spec in expected.items()):
+                state = "installed"
+    parent = next(p for p in target.parents if p.is_dir())
+    return {"state": state, "backend": RUNTIME_LABELS[backend], "space": INSTALL_GIB[backend],
+            "cpuSpace": INSTALL_GIB["cpu"], "free": round(shutil.disk_usage(parent).free / 1024**3, 1),
+            "uv": bool(shutil.which("uv")), "saved": saved_login() or bool(os.getenv("OMAIMAGE_HF_LOGIN"))}
+
+
+def run(command, reason, **options):
+    # Only the model downloader can receive a token, on its input pipe.
+    env = options.pop("env", os.environ.copy())
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH"):
+        env.pop(name, None)
+    try:
+        return subprocess.run(command, env=env, check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL if JSON_OUTPUT else None, **options)
+    except (OSError, subprocess.CalledProcessError):
+        raise SetupError(reason) from None
+
+
+def amd_supported(minor, topology=Path("/sys/class/kfd/kfd/topology/nodes")):
+    # KFD exposes integrated adapters even if the wheel has no kernels for
+    # them. Avoid the large ROCm download in that case. These are the targets
+    # reported by torch.cuda.get_arch_list() for the pinned sam3-amd.txt.
+    targets = {"gfx900", "gfx906", "gfx908", "gfx90a", "gfx942", "gfx1030",
+               "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201"}
+    for node in topology.glob("*/properties"):
+        try:
+            props = dict(row.split(maxsplit=1) for row in node.read_text().splitlines())
+            if props.get("drm_render_minor") == minor:
+                major, rest = divmod(int(props["gfx_target_version"]), 10000)
+                return f"gfx{major}{rest // 100:x}{rest % 100:x}" in targets
+        except (OSError, KeyError, ValueError):
+            continue
+    # With no KFD topology let the runtime probe the adapter instead.
+    return True
+
+
+def default_backend():
+    if Path("/dev/nvidiactl").exists():
+        return "nvidia"
+    # Prefer a discrete card over a display-only integrated adapter.
+    choices = []
+    for node in Path("/sys/class/drm").glob("renderD*/device"):
+        try:
+            vendor = (node / "vendor").read_text().strip()
+            boot_igpu = node.resolve().name.endswith(":00:02.0")
+            if (vendor == "0x1002" and os.access("/dev/kfd", os.R_OK | os.W_OK)
+                    and amd_supported(node.parent.name.removeprefix("renderD"))):
+                vram = int((node / "mem_info_vram_total").read_text())
+                choices.append((vram < 4 * 1024**3, "amd"))
+            if vendor == "0x8086":
+                choices.append((boot_igpu, "intel"))
+        except (OSError, ValueError):
+            continue
+    return min(choices)[1] if choices else "cpu"
+
+
+def check(folder):
+    if (folder.is_symlink() or not folder.is_dir() or folder.stat().st_mode & 0o002
+            or not (folder / "sam3.json").is_file()
+            or (folder / "sam3.json").read_bytes() != MANIFEST.read_bytes()):
+        raise SetupError("Missing or incompatible SAM 3 installation. Check your model folder.")
+    python = folder / "venv/bin/python"
+    if not python.is_file():
+        raise SetupError("The SAM 3 runtime is missing. Check your model folder.")
+    environment = {k: v for k, v in os.environ.items()
+                   if k in ("HOME", "PATH", "LANG", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                            "ROCR_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", "XDG_CACHE_HOME", "OMA_GPU_BACKEND")}
+    report("Verifying the SAM 3 files and model offline…")
+    result = run([python, "-I", "-B", FILES / "sam3.py", folder / "weights", "--check"],
+                 "SAM 3 verification failed. Check the runtime, model files and available memory.", env=environment)
+    message = result.stdout.decode(errors="replace").strip()
+    if not message.startswith("Verified SAM 3 "):
+        raise SetupError("The SAM 3 model could not be verified.")
+    return message
+
+
+def validate_files(source, manifest):
+    for name, spec in manifest["files"].items():
+        path = source / name
+        if not path.is_file() or path.stat().st_size != spec["bytes"]:
+            raise SetupError(f"Missing or incorrect SAM 3 file {name}. Choose the folder containing all nine files.")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sha256"]:
+                raise SetupError(f"Incorrect SAM 3 checksum for {name}.")
+
+
+def populate(stage, source, token):
+    manifest = json.loads(MANIFEST.read_text())
+    python = stage / "venv/bin/python"
+    weights = stage / "weights"
+    weights.mkdir()
+    if source is None:
+        # Authentication is handled by the model registry client during setup
+        # only. Fetch only the pinned safetensors checkpoint and its metadata.
+        source = stage / "download"
+        report("Downloading the SAM 3 model from huggingface.co (3.44 GB)…")
+        environment = dict(os.environ, HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_PROGRESS_BARS="1",
+                           HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+        run([python, "-I", "-c",
+             "import sys,json;from huggingface_hub import snapshot_download;"
+             "m=json.load(open(sys.argv[1]));"
+             "snapshot_download(m['repo'], revision=m['revision'], local_dir=sys.argv[2], "
+             "allow_patterns=list(m['files']), endpoint='https://huggingface.co', token=sys.stdin.read().strip())",
+             MANIFEST, source], "SAM 3 download failed. Check your connection and model access, then retry.",
+            env=environment, input=token.encode("ascii"))
+        validate_files(source, manifest)
+    else:
+        report("Copying the verified model files…")
+    for name in manifest["files"]:
+        path = source / name
+        if source == stage / "download" and not path.is_symlink():
+            path.rename(weights / name)
+        else:
+            shutil.copyfile(path, weights / name)
+    shutil.copyfile(MANIFEST, stage / "sam3.json")
+    check(stage)
+
+
+def main():
+    global JSON_OUTPUT
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--download", action="store_true", help="use your approved facebook/sam3 login")
+    mode.add_argument("--from-dir", type=Path, help="use previously downloaded SAM 3 model files")
+    mode.add_argument("--check", action="store_true", help="verify the local model and runtime offline")
+    mode.add_argument("--inspect", action="store_true", help="report local setup and disk space without using the network")
+    parser.add_argument("--json", action="store_true", help="report progress to OmaImage")
+    parser.add_argument("--token-stdin", action="store_true", help="read a one-time read token from standard input")
+    parser.add_argument("--backend", choices=["auto", *BACKENDS], default="auto",
+                        help="PyTorch build for a new installation (default: detect the graphics hardware)")
+    parser.add_argument("--output", type=Path, default=DEFAULT, help="model directory for an isolated installation")
+    args = parser.parse_args()
+    JSON_OUTPUT = args.json
+    if args.token_stdin and not args.download:
+        parser.error("--token-stdin requires --download")
+    target = args.output.absolute()
+    backend = args.backend
+    if backend == "auto":
+        backend = "cpu" if os.getenv("OMA_GPU_BACKEND", "").lower() == "cpu" else default_backend()
+    if args.inspect:
+        print(json.dumps({"status": inventory(target, backend)}))
+        return
+    if args.check or target.exists() or target.is_symlink():
+        report(check(target))
+        return
+    if not shutil.which("uv"):
+        raise SetupError("Install the uv package to prepare the private SAM 3 runtime.")
+    token = None
+    if args.download:
+        token = confirm_access(sys.stdin.readline(4097).strip() if args.token_stdin else "")
+    else:
+        report("Checking the local model files…")
+        validate_files(args.from_dir, json.loads(MANIFEST.read_text()))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with (target.parent / ".sam3-install.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError("SAM 3 setup is already running. Refresh after it finishes.")
+        if target.exists() or target.is_symlink():
+            report(check(target))
+            return
+        if shutil.disk_usage(target.parent).free < sum(f["bytes"] for f in json.loads(MANIFEST.read_text())["files"].values()):
+            raise SetupError("There is too little free space for SAM 3. Free some disk space and try again.")
+        install(target, args.from_dir, backend, token)
+
+
+def install(target, source, backend, token):
+    with tempfile.TemporaryDirectory(prefix=".sam3-", dir=target.parent) as temp:
+        stage = Path(temp) / "runtime"
+        stage.mkdir()
+        report("Preparing a private Python environment…")
+        run(["uv", "venv", "--no-config", "--no-project", "--relocatable", "--python", "3.12", stage / "venv"],
+            "Could not prepare Python 3.12. Check your connection and available disk space.")
+        report(f"Installing the {RUNTIME_LABELS[backend]} runtime. This can take several minutes…")
+        run(["uv", "pip", "install", "--no-config", "--python", stage / "venv/bin/python",
+             "--torch-backend", BACKENDS[backend], "--only-binary=:all:", "--require-hashes", "--strict",
+             "-r", LOCKS / "sam3-requirements.txt", "-r", LOCKS / f"sam3-{backend}.txt"],
+            "Could not install the model runtime. Check your connection and available disk space, then try again.")
+        populate(stage, source, token)
+        # Keep any download metadata out of the runtime.
+        if (stage / "download").is_dir():
+            shutil.rmtree(stage / "download")
+        stage.rename(target)
+    report("SAM 3 is ready. Open Select → Object in OmaImage.")
+
+
+def stop(*_):
+    # Unwind TemporaryDirectory and release the lock on a Stop request.
+    raise SystemExit(130)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        main()
+    except (SetupError, OSError, ValueError) as exc:
+        message = str(exc) if isinstance(exc, SetupError) else "Check available disk space and access to the model folder."
+        if JSON_OUTPUT:
+            print(json.dumps({"error": message}), flush=True)
+            sys.exit(1)
+        sys.exit(message)

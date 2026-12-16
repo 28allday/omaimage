@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Build the native application; no sibling engine checkout is needed.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+exec "$ROOT/bin/build-core" "$@"

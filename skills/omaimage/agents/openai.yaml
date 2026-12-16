@@ -1,0 +1,4 @@
+interface:
+  display_name: "OmaImage"
+  short_description: "Edit and generate images locally with OmaImage"
+  default_prompt: "Use $omaimage to list my local AI models and verify which tools are ready on this computer."

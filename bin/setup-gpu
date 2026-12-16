@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Prepare signed Vulkan development headers in this app's private prefix."""
+import pathlib
+import subprocess
+import urllib.request
+
+root = pathlib.Path(__file__).resolve().parents[1]
+target = root / "build/deps/vulkan"
+packages = target / "packages"
+packages.mkdir(parents=True, exist_ok=True)
+keyring = target / "archlinux.gpg"
+subprocess.run(["gpg", "--no-options", "--batch", "--yes", "--dearmor", "--output", str(keyring),
+                "/usr/share/pacman/keyrings/archlinux.gpg"], check=True)
+rows = subprocess.check_output(["pacman", "-Sp", "--print-format", "%n %l", "vulkan-headers"], text=True).splitlines()
+for row in rows:
+    name, original = row.split(" ", 1)
+    filename = original.rsplit("/", 1)[-1]
+    url = f"https://archive.archlinux.org/packages/{name[0]}/{name}/{filename}"
+    package = packages / filename
+    for suffix in ("", ".sig"):
+        path = pathlib.Path(str(package) + suffix)
+        if not path.exists():
+            temporary = pathlib.Path(str(path) + ".part")
+            urllib.request.urlretrieve(url + suffix, temporary)
+            temporary.replace(path)
+    subprocess.run(["gpgv", "--keyring", str(keyring), str(package) + ".sig", str(package)], check=True)
+    subprocess.run(["bsdtar", "-xf", str(package), "-C", str(target), "usr"], check=True)
+    print(f"Prepared {filename}")
+print("Vulkan headers ready; libplacebo >= 7 and the Vulkan loader are also required for GPU builds.")

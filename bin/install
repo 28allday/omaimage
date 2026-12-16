@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Install the published OmaImage package on Arch. Fetches the latest stable release
+# build and hands it to pacman; no source checkout or engine tree is needed.
+# Pass a tag to install a specific build: bin/install RELEASE_TAG
+set -euo pipefail
+
+REPO="${OMAIMAGE_REPO:-28allday/omaimage}"
+TAG="${1:-}"
+
+die() { echo "omaimage: $*" >&2; exit 1; }
+
+(( $# <= 1 )) && [[ "$TAG" != -* ]] || die "usage: bin/install [release-tag]"
+[ "$(uname -m)" = x86_64 ] || die "the package is built for x86_64, not $(uname -m)."
+command -v pacman >/dev/null || die "pacman is required; the package targets Arch Linux and its derivatives."
+# Choose stable releases by default. A published Beta requires its tag.
+# While a repository is private, use the signed-in gh command. Public installs
+# can use the release API and normal asset URLs without an account.
+if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+    stable=''
+    if [[ -z "$TAG" ]]; then
+        TAG=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // empty') || die "could not list releases on $REPO."
+        [[ -n "$TAG" ]] || die "no stable release published on $REPO yet."
+        stable=' and .isPrerelease == false'
+    fi
+    [[ "$TAG" != -* ]] || die "invalid release tag."
+    assets=$(gh release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease,assets \
+        --jq "select(.isDraft == false$stable)"' | .assets[] | [.name, (.digest // "-")] | @tsv') \
+        || die "could not read release information for $TAG."
+    download_asset() {
+        gh release download "$TAG" --repo "$REPO" --pattern "$1" --dir "$DOWNLOAD"
+    }
+else
+    if ! command -v curl >/dev/null || ! command -v jq >/dev/null; then
+        die "install curl and jq, or sign in with gh auth login."
+    fi
+    [[ "$REPO" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ ]] || die "expected an owner/repository pair."
+    fetch() {
+        curl -q --globoff --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$@"
+    }
+    release=latest
+    if [[ -n "$TAG" ]]; then
+        release="tags/$(jq -rn --arg tag "$TAG" '$tag | @uri')"
+    fi
+    info=$(fetch "https://api.github.com/repos/$REPO/releases/$release") \
+        || die "cannot read the public release. For a private repository, sign in with gh auth login."
+    TAG=$(jq -er --arg tag "$TAG" 'select(.draft == false and
+        (if $tag == "" then .prerelease == false else .tag_name == $tag end)) |
+        .tag_name | strings | select(length > 0)' <<< "$info") || die "no matching published release."
+    tag_url=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+    assets=$(jq -r '.assets[] | [.name, (.digest // "-")] | @tsv' <<< "$info") \
+        || die "could not read release assets."
+    download_asset() {
+        fetch --output "$DOWNLOAD/$1" "https://github.com/$REPO/releases/download/$tag_url/$1"
+    }
+fi
+
+# Match a single published package and check that specific file. Older
+# releases have an asset digest but no SHA256SUMS.
+name=''
+digest=''
+sums=no
+while IFS=$'\t' read -r asset checksum; do
+    case "$asset" in
+        SHA256SUMS) sums=yes ;;
+        omaimage-*-x86_64.pkg.tar.zst)
+            [[ "$asset" =~ ^omaimage-[a-zA-Z0-9._+~-]+-x86_64\.pkg\.tar\.zst$ ]] || die "unexpected package name."
+            [[ -z "$name" ]] || die "more than one OmaImage package on $TAG."
+            name=$asset
+            digest=$checksum
+            ;;
+    esac
+done <<< "$assets"
+[[ -n "$name" ]] || die "no published x86_64 OmaImage package on $TAG."
+if [[ "$digest" != - ]]; then
+    [[ "$digest" =~ ^sha256:[a-fA-F0-9]{64}$ ]] || die "invalid package digest."
+elif [[ "$sums" != yes ]]; then
+    die "no SHA-256 available for $name."
+fi
+
+DOWNLOAD="$(mktemp -d)"
+trap 'rm -rf "$DOWNLOAD"' EXIT
+
+echo "Fetching $TAG from $REPO..."
+download_asset "$name" \
+    || die "could not download $name."
+PACKAGE="$DOWNLOAD/$name"
+[[ -f "$PACKAGE" && ! -L "$PACKAGE" ]] || die "missing package $name."
+actual=$(sha256sum < "$PACKAGE")
+actual=${actual%% *}
+if [[ "$digest" != - && "sha256:$actual" != "${digest,,}" ]]; then
+    die "the downloaded package does not match its release digest."
+fi
+if [[ "$sums" == yes ]]; then
+    download_asset SHA256SUMS \
+        || die "could not download the published SHA256SUMS."
+    expected=$(awk -v file="$name" 'NF == 2 && ($2 == file || $2 == "*"file) {print $1}' "$DOWNLOAD/SHA256SUMS")
+    [[ "$actual" == "${expected,,}" ]] || die "missing, ambiguous or incorrect checksum for $name."
+fi
+[[ "$(pacman -Qpq "$PACKAGE")" == omaimage ]] || die "expected the omaimage package."
+
+entry=/usr/share/applications/omaimage.desktop
+personal="${XDG_DATA_HOME:-$HOME/.local/share}/applications/omaimage.desktop"
+if grep -qsE '^MimeType=.*image/x-xcf;' "$entry" "$personal"; then
+    echo "Your current editor supports XCF. New versions use PSD and PSB." >&2
+    echo "Before upgrading, keep your XCF originals and export both layered PSD and PNG copies." >&2
+    echo "PSD export can rasterize text and change the appearance. PNG preserves a flat reference." >&2
+    echo "Cancel at the pacman prompt if you still need to export or check your copies." >&2
+fi
+echo "Installing $(basename "$PACKAGE") with its required dependencies."
+sudo pacman -U "$PACKAGE"
+
+echo "Installed $(pacman -Q omaimage). Launch it with /usr/bin/omaimage [image...]"
+if [[ -f "$personal" && ! "$personal" -ef "$entry" ]]; then
+    echo "Your personal desktop entry may still launch another version from $personal." >&2
+    echo "Run /usr/bin/omaimage to open the newly installed package." >&2
+fi
+# Run as the desktop user. Older builds have no skill command.
+if [[ -f /usr/share/omaimage/skills/omaimage/SKILL.md && $EUID -ne 0 ]]; then
+    /usr/bin/omaimage skill --setup || echo "Check agent skill registration with omaimage skill." >&2
+fi
+if [[ -x /usr/bin/omaimage-install-sam3 ]]; then
+    echo "OmaImage includes offline selection, AI Fill, AI Upscale and AI Extend."
+    echo "Choose optional models on first launch or open Help → Local AI Setup."
+    echo "To open setup directly, run /usr/bin/omaimage --setup-ai as your desktop user."
+fi

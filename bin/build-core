@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Build OmaImage on its own engine (src/core) into build/core.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/tools/dev-linker.sh"
+OUT="$ROOT/build/core"
+JOBS="${OMAIMAGE_BUILD_JOBS:-$(nproc)}"
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo 'build-core: OMAIMAGE_BUILD_JOBS must be a positive integer' >&2; exit 1; }
+if [ "${OMA_SANITIZE:-0}" != 0 ]; then
+  echo 'build-core: the application build does not support sanitizer instrumentation' >&2
+  exit 1
+fi
+mkdir -p "$OUT"
+
+python3 "$ROOT/tools/engine-api.py" stubs "$OUT/engine_stubs.c.new"
+if ! cmp -s "$OUT/engine_stubs.c.new" "$OUT/engine_stubs.c"; then
+  mv -f "$OUT/engine_stubs.c.new" "$OUT/engine_stubs.c"
+else
+  rm -f "$OUT/engine_stubs.c.new"
+fi
+
+cmake -S "$ROOT/src/gpu" -B "$OUT/gpu" -DCMAKE_BUILD_TYPE=Release -DCMAKE_LINKER_TYPE="$oma_cmake_linker" \
+  -DVULKAN_INCLUDE_DIR=/usr/include > "$OUT/gpu-configure.log"
+cmake --build "$OUT/gpu" -j"$JOBS" > "$OUT/gpu-build.log"
+
+# The engine: C++20, compiled apart from the interface. Linked as objects because
+# the generated stubs are weak and would otherwise satisfy the linker first.
+mkdir -p "$OUT/engine"
+# Text: Pango over HarfBuzz, FreeType and fontconfig (the old engine's measured text code is C).
+TEXT_CFLAGS="$(pkg-config --cflags glib-2.0 pangocairo pangoft2 harfbuzz freetype2 fontconfig) $(pkg-config --cflags opencv5 2>/dev/null || pkg-config --cflags opencv4)"
+# An object is compiled again when its source or anything it includes is newer (the compiler's own
+# dependency list); new flags or a new compiler start from nothing. Its old object goes first.
+CXXFLAGS_ENGINE="-std=c++20 -O2 -g -Wall -Wextra -Wno-comment -Wno-unused-parameter -pthread -fPIC -I$ROOT $TEXT_CFLAGS"
+CFLAGS_ENGINE="-std=gnu11 -O2 -g -Wall -pthread -fPIC $TEXT_CFLAGS"
+STAMP="$(g++ --version | head -1) | $CXXFLAGS_ENGINE | $CFLAGS_ENGINE"
+if [ "$(cat "$OUT/engine/flags" 2>/dev/null)" != "$STAMP" ]; then rm -f "$OUT"/engine/*.o "$OUT"/engine/*.d; printf '%s' "$STAMP" > "$OUT/engine/flags"; fi
+fresh() {
+  local o="$1" d="${1%.o}.d" f
+  [ -f "$o" ] && [ -f "$d" ] || return 1
+  for f in $(sed -e 's/\\$//' -e 's/^[^:]*://' "$d"); do { [ ! -f "$f" ] || [ "$f" -nt "$o" ]; } && return 1; done
+  return 0
+}
+compiles=(); failed=0
+for source in "$ROOT"/src/core/*.cpp "$ROOT"/src/core/psd/*.cpp "$ROOT"/src/core/adjust/*.cpp "$ROOT"/src/core/style/*.cpp "$ROOT"/src/core/text/*.cpp "$ROOT"/src/core/filters/*.cpp \
+              "$ROOT"/src/core/text/*.c "$ROOT"/src/core/psd/*.c; do
+  [ -f "$source" ] || continue
+  object="$OUT/engine/$(basename "${source%.*}").o"
+  fresh "$object" && continue
+  rm -f "$object" "${object%.o}.d"
+  case "$source" in
+    *.c) gcc $CFLAGS_ENGINE -MMD -MF "${object%.o}.d" -c "$source" -o "$object" & ;;
+    *) g++ $CXXFLAGS_ENGINE -MMD -MF "${object%.o}.d" -c "$source" -o "$object" & ;;
+  esac
+  compiles+=($!)
+  # Keep the engine compile queue within the same job limit as CMake/qmake.
+  # Waiting for each queued PID also retains every compiler's failure status.
+  if [ "${#compiles[@]}" -ge "$JOBS" ]; then
+    wait "${compiles[0]}" || failed=1
+    compiles=("${compiles[@]:1}")
+  fi
+done
+# A failed compile leaves the old object behind, which would link without a word.
+for pid in "${compiles[@]}"; do wait "$pid" || failed=1; done
+[ "$failed" = 0 ] || { echo "build-core: an engine source did not compile" >&2; exit 1; }
+
+RAW_SOURCE=$("$ROOT/tools/build-raw-decoder" "$JOBS")
+
+# The texture worker for AI Fill and Remove the interface starts beside the binary (standard C++ only).
+g++ "${oma_link_flags[@]}" -std=c++17 -O2 -g "$ROOT/src/core/worker/fillworker.cpp" -o "$OUT/omaimage-fill"
+
+cd "$OUT"
+qmake6 "$ROOT/src/core/omaimage-core.pro" "RAW_SOURCE=$RAW_SOURCE" "${oma_qmake_flags[@]}" -o Makefile > qmake.log
+# A running app can still have the old module mapped while another instance starts.
+# qmake checks the normal target's dependencies; its link command writes to TARGET.
+staging=$(mktemp -d "$OUT/.publish-XXXXXX")
+trap 'rm -f "$staging/omaimage" "$staging/omaimage-colour-gpu.so"; rmdir "$staging"' EXIT
+# qmake changes LFLAGS when switching between development and packaging.
+# The generated target only depends on objects, so force just the final
+# link when the flags differ from the last successfully published binary.
+link_flags=$(grep -E '^LFLAGS[[:space:]]*=' Makefile)
+relink=()
+if [[ "$(cat .omaimage-link-flags 2>/dev/null || :)" != "$link_flags" ]]; then
+  relink=(--eval='.PHONY: omaimage')
+fi
+make -j"$JOBS" "${relink[@]}" TARGET="$staging/omaimage"
+if ! cmp -s "$OUT/gpu/omaimage-colour-gpu.so" "$OUT/omaimage-colour-gpu.so"; then
+  install -m755 "$OUT/gpu/omaimage-colour-gpu.so" "$staging/omaimage-colour-gpu.so"
+  mv -f "$staging/omaimage-colour-gpu.so" "$OUT/omaimage-colour-gpu.so"
+fi
+if [ -f "$staging/omaimage" ]; then
+  mv -f "$staging/omaimage" "$OUT/omaimage"
+  printf '%s\n' "$link_flags" > .omaimage-link-flags
+fi
+# Every engine object must be older than the binary.
+for object in "$OUT"/engine/*.o; do
+  [ "$OUT/omaimage" -nt "$object" ] || { echo "build-core: $object is newer than the binary" >&2; exit 1; }
+done
+echo "built $OUT/omaimage"

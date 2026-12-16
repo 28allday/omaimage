@@ -1,0 +1,30 @@
+OmaImage local selection, AI Fill and AI Upscale
+
+YOLOX Nano, Megvii, Inc. and its affiliates. Apache-2.0, see LICENSE.yolox.
+https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0
+
+SAM 2.1 Hiera Tiny, Meta Platforms, Inc. and affiliates.
+Apache-2.0, see LICENSE.sam2. Unmodified encoder and decoder exported by nrl-ai.
+https://github.com/facebookresearch/sam2
+https://huggingface.co/nrl-ai/samexporter-onnx-models/tree/5050a79cd4b912dd745fff83047c4ef6fbd97be5/sam2_1_hiera_tiny
+
+Optional SAM 3, Meta Platforms, Inc. Installed separately with its own
+licence from the approved user's Hugging Face account. See sam3.json.
+https://huggingface.co/facebook/sam3
+
+LaMa, unmodified ONNX export by Carve. Apache-2.0, see LICENSE.lama.
+https://github.com/advimman/lama
+https://github.com/Carve-Photos/lama
+https://huggingface.co/Carve/LaMa-ONNX/tree/c3c0c9e468934d62e79c329e35d82dd09ff8c444
+
+4x Nomos8k SPAN OTF Medium, Helaman (Philip Hofmann).
+CC BY 4.0, see LICENSE.nomos8k and https://creativecommons.org/licenses/by/4.0/
+https://openmodeldb.info/models/4x-Nomos8k-span-otf-medium
+OmaImage converted the RVE checkpoint to a fused FP32 ONNX graph with dynamic
+spatial dimensions. The weights were not retrained. See selection.json for hashes.
+
+ONNX Runtime and the WebGPU execution provider, Microsoft Corporation. MIT, see LICENSE.onnxruntime.
+Additional runtime notices are beside the library in ThirdPartyNotices.txt.
+https://github.com/microsoft/onnxruntime
+
+The original download URLs, sizes and SHA-256 hashes are in selection.json.

@@ -1,0 +1,8 @@
+<RCC>
+    <qresource prefix="/selection">
+        <file>selection.json</file>
+        <file>sam3.json</file>
+        <file>sam3.py</file>
+        <file>omarchy.py</file>
+    </qresource>
+</RCC>

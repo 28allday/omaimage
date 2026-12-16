@@ -1,0 +1,58 @@
+#include "verifiedruntime.h"
+#include "../core/worker/onnxruntime/onnxruntime_c_api.h"
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <stdexcept>
+
+VerifiedRuntime::VerifiedRuntime(Task task) {
+    const bool fill = task == Task::Fill;
+    const bool upscale = task == Task::Upscale;
+    const char *missing = upscale ? "The local AI Upscale files are missing or damaged. Reinstall OmaImage to restore them."
+                               : fill ? "The local AI Fill files are missing or damaged. Reinstall OmaImage to restore them."
+                               : "The local selection files are missing or damaged. Reinstall OmaImage to restore them.";
+    const QDir directory(QCoreApplication::applicationDirPath() + "/selection");
+    if (QFileInfo(directory.absolutePath()).isSymLink()) throw std::runtime_error(missing);
+    QFile manifest(":/selection/selection.json");
+    if (!manifest.open(QIODevice::ReadOnly)) throw std::runtime_error(missing);
+    const auto files = QJsonDocument::fromJson(manifest.readAll()).object()["files"].toArray();
+    QString runtime;
+    int models = 0;
+    bool pluginReady = false;
+    for (const auto &value : files) {
+        const auto entry = value.toObject();
+        const auto name = entry["name"].toString();
+        // Verify only this worker's models. They can be serviced independently.
+        if (name.endsWith(".onnx")) {
+            const auto owner = name == "lama.onnx" ? Task::Fill : name == "nomos8k.onnx" ? Task::Upscale : Task::Selection;
+            if (task != owner) continue;
+        }
+        const QFileInfo info(directory, name);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        QFile file(info.absoluteFilePath());
+        const bool ok = !info.isSymLink() && info.isFile() && info.size() == entry["bytes"].toInteger() &&
+                        file.open(QIODevice::ReadOnly) && hash.addData(&file) &&
+                        hash.result().toHex() == entry["sha256"].toString();
+        if (name == "libonnxruntime_providers_webgpu.so") {
+            pluginReady = ok;
+            continue;
+        }
+        if (name.endsWith(".onnx")) ++models;
+        if (!ok) throw std::runtime_error(missing);
+        if (name.startsWith("libonnxruntime.so.")) runtime = file.fileName();
+    }
+    if (runtime.isEmpty() || models != (task == Task::Selection ? 3 : 1)) throw std::runtime_error(missing);
+    library.setFileName(runtime);
+    const auto getApi = reinterpret_cast<decltype(&OrtGetApiBase)>(library.resolve("OrtGetApiBase"));
+    api = getApi ? getApi()->GetApi(ORT_API_VERSION) : nullptr;
+    if (!api) throw std::runtime_error(missing);
+    path = (directory.absolutePath() + '/').toStdString();
+    if (pluginReady)
+        device = qEnvironmentVariable(upscale ? "OMAIMAGE_UPSCALE_DEVICE" :
+                                      fill ? "OMAIMAGE_LAMA_DEVICE" : "OMAIMAGE_SAM_DEVICE").toStdString();
+}

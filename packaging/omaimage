@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Relocatable native runtime, using system libraries.
+set -euo pipefail
+APP_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export OMAIMAGE_DATA_DIR="$APP_ROOT/share/omaimage"
+export XDG_DATA_DIRS="$APP_ROOT/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+case "${1-}" in
+    skill|ai|--ai|-h|--help|--version) exec "$APP_ROOT/libexec/omaimage/omaimage" "$@" ;;
+esac
+export GIMP3_DIRECTORY="${OMAIMAGE_GIMP_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omaimage/engine}"
+export GIMP3_CACHEDIR="${OMAIMAGE_CACHE_DIR:-$GIMP3_DIRECTORY/cache}"
+mkdir -p "$GIMP3_DIRECTORY"
+exec "$APP_ROOT/libexec/omaimage/omaimage" "$@"

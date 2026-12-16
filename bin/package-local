@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Stage a relocatable local OmaImage bundle and an Arch package recipe.
+
+Uses already built local artifacts. Never installs, downloads or publishes.
+System libraries remain package dependencies; no other Oma app is required.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+binary = Path(os.environ.get('OMAIMAGE_PACKAGE_BINARY', root/'build/core/omaimage')).resolve()
+output = Path(sys.argv[1] if len(sys.argv)>1 else root / 'build/packages').resolve()
+for path in [binary, root/'build/core/omaimage-fill', root/'LICENSE']:
+    if not path.exists():
+        raise SystemExit(f'Missing build input: {path}')
+output.mkdir(parents=True, exist_ok=True)
+run = Path(tempfile.mkdtemp(prefix='local-', dir=output))
+stage = run/'omaimage'
+stage.mkdir()
+
+def copy(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, destination, symlinks=True)
+    else:
+        shutil.copy2(source, destination)
+
+copy(binary, stage/'libexec/omaimage/omaimage')
+copy(root/'build/core/omaimage-fill', stage/'libexec/omaimage/omaimage-fill')
+# Save the local symbols separately. The runtime manifest and the Arch
+# package must describe the same stripped bytes, so do this before hashing.
+symbols = run/'symbols'
+symbols.mkdir(mode=0o700)
+for program in ('omaimage', 'omaimage-fill'):
+    runtime = stage/'libexec/omaimage'/program
+    debug = symbols/(program+'.debug')
+    subprocess.run(['objcopy', '--only-keep-debug', runtime, debug], check=True)
+    subprocess.run(['objcopy', '--strip-debug', '--add-gnu-debuglink=' + str(debug), runtime], check=True)
+raw_library = 'libraw_r-omaimage.so.25'
+copy(root/'build/core/raw'/raw_library, stage/'libexec/omaimage/raw'/raw_library)
+copy(root/'third_party/libraw', stage/'share/licenses/omaimage/libraw')
+module = root/'build/core/omaimage-colour-gpu.so'
+if module.exists():
+    copy(module, stage/'libexec/omaimage'/module.name)
+copy(root/'packaging/omaimage', stage/'bin/omaimage')
+(stage/'bin/omaimage').chmod(0o755)
+for name in ('SKILL.md', 'agents/openai.yaml'):
+    copy(root/'skills/omaimage'/name, stage/'share/omaimage/skills/omaimage'/name)
+# Keep the optional gated checkpoint and PyTorch environment outside the bundle.
+copy(root/'bin/install-sam3', stage/'bin/omaimage-install-sam3')
+(stage/'bin/omaimage-install-sam3').chmod(0o755)
+for name in ('sam3.json', 'sam3.py'):
+    copy(root/'src/core/worker'/name, stage/'share/omaimage/sam3'/name)
+for backend in ('requirements', 'nvidia', 'intel', 'amd', 'cpu'):
+    name = f'sam3-{backend}.txt'
+    copy(root/'tools'/name, stage/'share/omaimage/sam3'/name)
+selection = stage/'libexec/omaimage/selection'
+subprocess.run([root/'bin/install-selection-model', '--from-dir', root/'build/core/selection',
+                '--output', selection], check=True)
+notices = stage/'share/licenses/omaimage/selection'
+for name in ('selection.json', 'LICENSE.yolox', 'LICENSE.sam2', 'LICENSE.lama', 'LICENSE.nomos8k', 'NOTICE'):
+    copy(root/'src/core/worker'/name, notices/name)
+copy(root/'src/core/worker/onnxruntime/LICENSE', notices/'LICENSE.onnxruntime')
+copy(root/'packaging/omaimage.desktop', stage/'share/applications/omaimage.desktop')
+copy(root/'src/qml', stage/'share/omaimage/qml')
+# The upscaler is already verified and installed beside ONNX Runtime.
+shutil.copytree(root/'assets', stage/'share/omaimage/assets', symlinks=True,
+                ignore=shutil.ignore_patterns('nomos8k.onnx'))
+copy(root/'src/fonts/fontfiles.py', stage/'share/omaimage/fonts/fontfiles.py')
+copy(root/'assets/omaimage.svg', stage/'share/icons/hicolor/scalable/apps/omaimage.svg')
+copy(root/'colour', stage/'share/omaimage/colour')
+copy(root/'src/icons/LICENSE.lucide', stage/'share/licenses/omaimage/LICENSE.lucide')
+copy(root/'LICENSE', stage/'share/licenses/omaimage/COPYING')
+# Development metadata and interpreter caches have no place in the runtime.
+for p in sorted(stage.rglob('*'), reverse=True):
+    if p.is_dir() and p.name in {'pkgconfig','cmake','__pycache__'}:
+        shutil.rmtree(p)
+    elif p.is_file() and p.suffix in {'.a','.la','.pyc'}:
+        p.unlink()
+for p in stage.rglob('*'):
+    if p.is_symlink() and not p.resolve().is_relative_to(stage):
+        raise SystemExit(f'Runtime symlink escapes the bundle: {p.relative_to(stage)}')
+
+env = dict(os.environ)
+env.pop('LD_LIBRARY_PATH', None)
+env.pop('GI_TYPELIB_PATH', None)
+libraries, optional_libraries = set(), set()
+unresolved = []
+for p in stage.rglob('*'):
+    if not p.is_file() or p.is_symlink():
+        continue
+    with p.open('rb') as f:
+        elf = f.read(4)==b'\x7fELF'
+    if not elf:
+        continue
+    # Keep the verified private runtime byte-identical. Its only search path
+    # is its own directory. No build-tree rpath may rescue a missing library.
+    if p.parent == selection:
+        if subprocess.check_output(['patchelf','--print-rpath',p], text=True).strip() != '$ORIGIN':
+            raise SystemExit(f'Unexpected selection library search path: {p}')
+    elif p == stage/'libexec/omaimage/omaimage':
+        if raw_library not in subprocess.check_output(['patchelf','--print-needed',p], text=True).splitlines():
+            raise SystemExit('Rebuild OmaImage with the X3F-enabled RAW decoder.')
+        subprocess.run(['patchelf','--set-rpath','$ORIGIN/raw',p], check=True)
+    else:
+        subprocess.run(['patchelf','--remove-rpath',str(p)], check=True)
+    result = subprocess.run(['ldd',str(p)],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    if 'not found' in result.stdout:
+        unresolved.append(f'{p.relative_to(stage)}:\n{result.stdout}')
+    for match in re.finditer(r'(?:=>\s+)?(/\S+)\s+\(',result.stdout):
+        dependency = Path(match.group(1)).resolve()
+        if not dependency.is_relative_to(stage):
+            if not dependency.is_relative_to('/usr'):
+                raise SystemExit(f'Unbundled private dependency: {dependency}')
+            (optional_libraries if p==stage/'libexec/omaimage/omaimage-colour-gpu.so' else libraries).add(str(dependency))
+if unresolved:
+    raise SystemExit('Missing runtime libraries:\n'+'\n'.join(unresolved))
+
+# Include Qt plugins/QML and interpreters loaded at runtime, in addition to ELF
+# dependencies. Arch installs these normally; hardware drivers stay optional.
+# TIFF and WebP are loaded as Qt image plugins and do not appear in ldd.
+packages = {'bash','coreutils','qt6-base','qt6-declarative','qt6-imageformats','qt6-svg','python','uv','noto-fonts','fontconfig'}
+if shutil.which('pacman'):
+    for library in sorted(libraries):
+        owner = subprocess.run(['pacman','-Qqo',library],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        if owner.returncode:
+            raise SystemExit(f'No system package owns {library}')
+        packages.update(owner.stdout.splitlines())
+revision = subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
+qt_version = subprocess.check_output(['pkg-config','--modversion','Qt6Gui'],text=True).strip()
+# QRhi and QShaderBaker are private Qt APIs. Accept bug-fix releases of the
+# Qt series this binary was built with, and require a rebuild for the next
+# minor series; never install it against an untested private ABI.
+qt_major, qt_minor = (int(part) for part in qt_version.split('.')[:2])
+for name in ('qt6-base','qt6-declarative','qt6-shadertools'):
+    packages.discard(name)
+    packages.add(f'{name}>={qt_version}')
+    packages.add(f'{name}<{qt_major}.{qt_minor+1}')
+count = subprocess.check_output(['git','-C',str(root),'rev-list','--count','HEAD'],text=True).strip()
+dirty = bool(subprocess.check_output(['git','-C',str(root),'status','--porcelain'],text=True).strip())
+manifest = {'engine':'native','sourceBinarySha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'project':'omaimage','revision':revision,'uncommittedSource':dirty,'qtPrivateApiVersion':qt_version,
+            'systemPackages':sorted(packages),'optionalGpuLibraries':sorted(optional_libraries-libraries),'files':{}}
+for p in sorted(stage.rglob('*')):
+    if p.is_file() and not p.is_symlink():
+        manifest['files'][str(p.relative_to(stage))]=hashlib.sha256(p.read_bytes()).hexdigest()
+# Two local previews can have the same HEAD but ship different files.
+# Include runtime resources (for example QML) as well as the executable.
+version = f'0.1.0beta.r{count}.g{revision[:8]}'
+if dirty:
+    identity = json.dumps(manifest['files'], sort_keys=True).encode()
+    version += '.preview' + hashlib.sha256(identity).hexdigest()[:12]
+manifest['packageVersion'] = version
+(stage/'share/omaimage/bundle.json').write_text(json.dumps(manifest,indent=2)+'\n')
+archive = run/'omaimage-local.tar.gz'
+with tarfile.open(archive,'w:gz') as tar:
+    tar.add(stage,arcname='omaimage')
+digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+gpu_packages = {'vulkan-icd-loader': 'optional Vulkan acceleration', 'libplacebo': 'optional Vulkan colour previews'}
+optional = [f'{name}: {description}' for name, description in gpu_packages.items() if name not in packages]
+optional.append('omarchy-local-ai: local image generation and editing with the model manager')
+recipe = f'''# Built from local artifacts only. Run makepkg here to create an Arch package.
+pkgname=omaimage
+pkgver={version}
+pkgrel=1
+pkgdesc='OmaImage raster editor with its native engine and optional Vulkan processing'
+arch=('x86_64')
+url='https://github.com/28allday/omaimage'
+license=('GPL-3.0-or-later')
+depends=({' '.join(repr(p) for p in sorted(packages))})
+optdepends=({' '.join(repr(p) for p in optional)})
+options=('!strip')
+source=('omaimage-local.tar.gz')
+sha256sums=('{digest}')
+package() {{
+    mkdir -p "$pkgdir/usr"
+    cp -a --no-preserve=ownership "$srcdir/omaimage/." "$pkgdir/usr/"
+    chmod -R a+rX "$pkgdir/usr"
+}}
+'''
+(run/'PKGBUILD').write_text(recipe)
+print(f'Local bundle: {stage}')
+print(f'Archive and Arch recipe: {run}')

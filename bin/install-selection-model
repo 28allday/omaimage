@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Prepare OmaImage's private YOLOX Nano, SAM 2.1, LaMa and Nomos8k runtime."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT = ROOT / "build/core/selection"
+MANIFEST = json.loads((ROOT / "src/core/worker/selection.json").read_text())
+
+
+def verify(path, spec):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != spec["bytes"]:
+        raise SystemExit(f"Missing or incorrect local AI file at {path}")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != spec["sha256"]:
+            raise SystemExit(f"Local AI file checksum mismatch at {path}")
+
+
+def fetch(spec, path):
+    subprocess.run(["curl", "-q", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
+                    "--max-filesize", str(spec["bytes"]), "--connect-timeout", "15", "--max-time", "900",
+                    "--retry", "2", "--output", path, spec["url"]], check=True)
+    verify(path, spec)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--check", action="store_true", help="verify a prepared runtime")
+    source.add_argument("--download", action="store_true", help="fetch the pinned x86-64 runtime and models")
+    source.add_argument("--from-dir", type=Path, help="use the local files listed in selection.json")
+    parser.add_argument("--output", type=Path, default=DEFAULT, help="destination beside the executable")
+    args = parser.parse_args()
+    target = args.output.absolute()
+    if target.is_symlink():
+        raise SystemExit(f"Refusing a symbolic link at {target}")
+    # Allow an existing installation to gain more models without replacing any
+    # file already in use. Fail on mismatched or linked inputs as before.
+    missing = []
+    for spec in MANIFEST["files"]:
+        path = target / spec["name"]
+        if args.check or path.exists() or path.is_symlink():
+            verify(path, spec)
+        else:
+            missing.append(spec)
+    if not missing:
+        print(f"Verified YOLOX Nano, SAM 2.1, LaMa and Nomos8k in {target}")
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp) / "selection"
+        stage.mkdir()
+        for spec in missing:
+            path = stage / spec["name"]
+            if "asset" in spec and not (args.from_dir and (args.from_dir / spec["name"]).exists()):
+                shutil.copyfile(ROOT / spec["asset"], path)
+            elif args.from_dir:
+                shutil.copyfile(args.from_dir / spec["name"], path)
+            elif "member" in spec:
+                archive_spec = MANIFEST["wheels"][spec["wheel"]]
+                wheel = Path(temp) / archive_spec["name"]
+                if not wheel.exists():
+                    fetch(archive_spec, wheel)
+                with zipfile.ZipFile(wheel) as archive, archive.open(spec["member"]) as src, path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                fetch(spec, path)
+            verify(path, spec)
+            path.chmod(0o644)
+        stage.chmod(0o755)
+        if target.is_dir() and not target.is_symlink():
+            for path in stage.iterdir():
+                (target / path.name).hardlink_to(path)
+        else:
+            stage.rename(target)
+    print(f"Prepared YOLOX Nano, SAM 2.1, LaMa and Nomos8k in {target}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+        raise SystemExit(f"Cannot prepare local AI files. {error}")

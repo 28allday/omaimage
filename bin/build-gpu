@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/tools/dev-linker.sh"
+OUT="$ROOT/build"
+choice="${OMAIMAGE_GPU:-auto}"
+headers="${OMAIMAGE_VULKAN_INCLUDE:-$OUT/deps/vulkan/usr/include}"
+if [ ! -f "$headers/vulkan/vulkan.h" ]; then headers=/usr/include; fi
+available=0
+if pkg-config --exists 'libplacebo >= 7' && [ -f "$headers/vulkan/vulkan.h" ]; then available=1; fi
+vulkan=ON
+if [ "$choice" = off ] || { [ "$choice" = auto ] && [ "$available" = 0 ]; }; then
+  vulkan=OFF
+  python3 - "$OUT" <<'PY'
+import pathlib, sys
+for name in ('omaimage-colour-gpu.so','omaimage-gpu-probe'):
+    (pathlib.Path(sys.argv[1])/name).unlink(missing_ok=True)
+PY
+  echo 'Compute module omitted; CPU processing remains available. Qt selects the interface backend separately.'
+fi
+if [ "$choice" != auto ] && [ "$choice" != on ] && [ "$choice" != off ]; then echo 'OMAIMAGE_GPU must be auto, on or off.' >&2; exit 1; fi
+cmake -S "$ROOT/src/gpu" -B "$OUT/gpu" -DCMAKE_BUILD_TYPE=Release -DCMAKE_LINKER_TYPE="$oma_cmake_linker" \
+  -DCMAKE_PREFIX_PATH="${OMAIMAGE_OCIO_PREFIX:-$OUT/deps/ocio/usr}" \
+  -DOMA_GPU_VULKAN="$vulkan" -DVULKAN_INCLUDE_DIR="$headers"
+cmake --build "$OUT/gpu" -j2
+cp "$OUT/gpu/libomaimage-presentation.a" "$OUT/libomaimage-presentation.a"
+if [ "$vulkan" = OFF ]; then exit 0; fi
+cp "$OUT/gpu/omaimage-colour-gpu.so" "$OUT/omaimage-colour-gpu.so.new"
+mv -f "$OUT/omaimage-colour-gpu.so.new" "$OUT/omaimage-colour-gpu.so"

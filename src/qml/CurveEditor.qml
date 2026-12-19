@@ -3,8 +3,9 @@ import QtQuick.Controls as C
 import "ui"
 
 // PSD-style curves grid for the gimp:curves session: click adds a
-// point, drag moves it (x kept between its neighbours), dragging it off
-// the grid deletes it, Delete removes the selected point. Input/Output
+// point on the curve, drag moves it (x kept between its neighbours),
+// right-click or dragging it off the grid deletes it, Delete removes the
+// selected point. Input/Output
 // read in 0..255 like PSD. All state lives in the engine's curve;
 // this only draws it and forwards edits.
 Item {
@@ -54,7 +55,8 @@ Item {
     function inputCodeMax() { return selected >= 0 && selected < points.length - 1 ? Math.round(points[selected + 1].x * 255) - 1 : 255 }
 
     property var bins: []
-    function refresh() { points = Engine.curvePoints(); bins = Engine.filterHistogram(-1); freeMode = Engine.curveType() === 1; canvas.requestPaint() }
+    // The histogram is the input picture, so a drag does not change it.
+    function refresh() { points = Engine.curvePoints(); if (!area.dragging) bins = Engine.filterHistogram(-1); freeMode = Engine.curveType() === 1; canvas.requestPaint() }
     Component.onCompleted: refresh()
     Connections {
         target: Engine
@@ -62,6 +64,33 @@ Item {
         function onFilterChanged() { ed.selected = -1; ed.refresh() }
         function onCurvePointPicked(i) { ed.selected = i; ed.refresh(); presetCombo.currentIndex = 0 }
     }
+
+    // A drag keeps only the newest pointer position and sends it once a
+    // frame. The preview is drawn before the next one, so the point stays
+    // under the pointer on a large picture.
+    property var pendingMove: null
+    function queueMove(p) { pendingMove = p; if (!moveTimer.running) moveTimer.start() }
+    function applyMove() {
+        moveTimer.stop()
+        const p = pendingMove
+        pendingMove = null
+        if (!p || selected < 0 || selected >= points.length) return
+        if (pointModel) {
+            const input = Math.max(inputCodeMin(), Math.min(inputCodeMax(), Math.round(p.x * 255)))
+            Engine.curveSetCode(selected, input, p.y * 255)
+            return
+        }
+        // keep x strictly between the neighbours so points never cross
+        let lo = 0, hi = 1
+        const eps = 1 / grid
+        if (selected > 0) lo = points[selected - 1].x + eps
+        if (selected < points.length - 1) hi = points[selected + 1].x - eps
+        // end points stay on their edge
+        const x = (selected === 0) ? 0 : (selected === points.length - 1) ? 1
+                : Math.max(lo, Math.min(hi, p.x))
+        Engine.curveSet(selected, x, p.y)
+    }
+    Timer { id: moveTimer; interval: 16; onTriggered: ed.applyMove() }
 
     // grid ↔ curve space (y up)
     function toCurve(px, py) { return Qt.point(Math.max(0, Math.min(1, px / grid)), Math.max(0, Math.min(1, 1 - py / grid))) }
@@ -103,7 +132,7 @@ Item {
             c.stroke()
             for (let i = 0; !ed.freeMode && i < ed.points.length; i++) {
                 const g = ed.toGrid(ed.points[i].x, ed.points[i].y)
-                c.beginPath(); c.arc(g.x, g.y, 4, 0, Math.PI * 2)
+                c.beginPath(); c.arc(g.x, g.y, i === ed.selected ? 5 : 4, 0, Math.PI * 2)
                 c.fillStyle = i === ed.selected ? Theme.accent : Theme.pasteboard
                 c.strokeStyle = i === ed.selected ? Theme.accent : Theme.textPrimary
                 c.fill(); c.stroke()
@@ -115,12 +144,24 @@ Item {
             id: area
             anchors.fill: parent
             hoverEnabled: true
+            // The settings list scrolls. Keep the drag here so the list cannot
+            // take it and leave the point following the pointer.
+            preventStealing: true
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            cursorShape: dragging ? Qt.ClosedHandCursor : Qt.CrossCursor
             property bool dragging: false
+            onCanceled: { ed.applyMove(); dragging = false }
             onPressed: (m) => {
                 // Finish a pending numeric edit while its original point is selected.
                 if (ed.pointModel) ed.forceActiveFocus()
                 presetCombo.currentIndex = 0   // a hand edit is Custom again
                 const p = ed.toCurve(m.x, m.y)
+                if (m.button === Qt.RightButton) {   // remove the point under the pointer
+                    const target = ed.freeMode ? -1 : Engine.curveClosest(p.x, p.y, 10 / ed.grid)
+                    if (target >= 0) { ed.selected = target; ed.deleteSelected() }
+                    ed.forceActiveFocus(); canvas.requestPaint()
+                    return
+                }
                 if (ed.freeMode) {   // pencil: paint the sample under the press
                     Engine.curveDraw(p.x, p.y, p.x, p.y)
                     ed.lastDraw = p
@@ -130,7 +171,10 @@ Item {
                 }
                 const hit = Engine.curveClosest(p.x, p.y, 10 / ed.grid)
                 if (hit >= 0) ed.selected = hit
-                else ed.selected = ed.pointModel ? Engine.curveAddCode(p.x * 255, p.y * 255) : Engine.curveAdd(p.x, p.y)
+                else {   // a new point starts on the curve, so the picture does not jump
+                    const on = Engine.curveMap(p.x)
+                    ed.selected = ed.pointModel ? Engine.curveAddCode(p.x * 255, on * 255) : Engine.curveAdd(p.x, on)
+                }
                 dragging = ed.selected >= 0
                 ed.forceActiveFocus()
                 canvas.requestPaint()
@@ -138,6 +182,7 @@ Item {
             onPositionChanged: (m) => {
                 ed.hoverIn = Math.max(0, Math.min(1, m.x / ed.grid))
                 ed.hoverOut = Engine.curveMap(ed.hoverIn)
+                if (dragging && !pressed) dragging = false
                 if (!dragging) return
                 if (ed.freeMode) {   // interpolated segment from the last event
                     const q = ed.toCurve(m.x, m.y)
@@ -145,24 +190,10 @@ Item {
                     ed.lastDraw = q
                     return
                 }
-                if (ed.selected < 0) return
-                const p = ed.toCurve(m.x, m.y)
-                if (ed.pointModel) {
-                    const input = Math.max(ed.inputCodeMin(), Math.min(ed.inputCodeMax(), Math.round(p.x * 255)))
-                    Engine.curveSetCode(ed.selected, input, p.y * 255)
-                    return
-                }
-                // keep x strictly between the neighbours so points never cross
-                let lo = 0, hi = 1
-                const eps = 1 / ed.grid
-                if (ed.selected > 0) lo = ed.points[ed.selected - 1].x + eps
-                if (ed.selected < ed.points.length - 1) hi = ed.points[ed.selected + 1].x - eps
-                // end points stay on their edge
-                const x = (ed.selected === 0) ? 0 : (ed.selected === ed.points.length - 1) ? 1
-                        : Math.max(lo, Math.min(hi, p.x))
-                Engine.curveSet(ed.selected, x, p.y)
+                if (ed.selected >= 0) ed.queueMove(ed.toCurve(m.x, m.y))
             }
             onReleased: (m) => {
+                ed.applyMove()
                 if (dragging && ed.canDeleteSelected() &&
                     (m.x < -20 || m.x > width + 20 || m.y < -20 || m.y > height + 20)) {
                     ed.deleteSelected()   // dragged off the grid

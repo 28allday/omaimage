@@ -543,7 +543,7 @@ int oma_engine_init(const char *) {
 #endif
 const char *oma_engine_version(void);
 #if BRIDGE_HERE
-const char *oma_engine_version(void) { return "OmaImage 0.1.0-beta.2"; }
+const char *oma_engine_version(void) { return "OmaImage 0.1.0-beta.3"; }
 #endif
 void oma_engine_shutdown(void);
 #if BRIDGE_HERE

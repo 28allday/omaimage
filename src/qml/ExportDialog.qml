@@ -145,7 +145,7 @@ Popup {
         destination.nameFilters=[format.toUpperCase()+" (*."+format+")"]
         const names=[board,comp].filter(item=>item).map(item=>item.name.replace(/[^\p{L}\p{N}._ -]/gu,"_").slice(0,48))
         const suffix=names.map(name=>" - "+encodeURIComponent(name)).join("")
-        destination.selectedFile=String(suggested).replace(/\.png$/i,suffix+"."+format)
+        destination.suggestedFile=String(suggested).replace(/\.png$/i,suffix+"."+format)
         destination.open()
     }
     function write(url) {
@@ -157,9 +157,8 @@ Popup {
             close()
         } else error=Documents.error
     }
-    FileDialog {
-        id:destination;objectName:"exportDestinationDialog";title:qsTr("Export a copy")
-        fileMode:FileDialog.SaveFile
+    SaveFileDialog {
+        id:destination;dialogName:"exportDestinationDialog";title:qsTr("Export a copy")
         onAccepted:dlg.write(selectedFile)
     }
     Connections {

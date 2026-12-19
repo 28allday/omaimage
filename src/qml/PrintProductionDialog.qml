@@ -98,9 +98,8 @@ C.Popup {
         destination.title=plates?qsTr("Save Separate Plates"):qsTr("Save Print PDF")
         destination.open()
     }
-    FileDialog {
+    SaveFileDialog {
         id: destination
-        fileMode:FileDialog.SaveFile
         nameFilters:[qsTr("PDF document (*.pdf)")]
         defaultSuffix:"pdf"
         onAccepted:dlg.run({command:dlg.separate?"separate":"pdf",url:selectedFile,profile:dlg.profilePath},

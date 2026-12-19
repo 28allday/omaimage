@@ -971,18 +971,18 @@ C.ApplicationWindow {
         target: Recovery
         function onProblem(message) { win.statusMessage=message;win.statusSeverity=1 }
     }
-    FileDialog {
+    SaveFileDialog {
         id: documentSaveDialog
-        objectName: "documentSaveDialog"
+        dialogName: "documentSaveDialog"
         title: Documents.copying ? qsTr("Save a copy of the document") : qsTr("Save OmaImage document")
-        fileMode: FileDialog.SaveFile
         nameFilters: [qsTr("Layered document (*.psd)"), qsTr("Large document (*.psb)")]
-        defaultSuffix: selectedNameFilter.index === 1 ? "psb" : "psd"
+        filterSuffixes: ["psd", "psb"]
+        defaultSuffix: "psd"
         onAccepted: Documents.acceptPath(selectedFile)
         onRejected: if(Documents.awaitingPath)Documents.cancel()
         Connections {
             target: Documents
-            function onSavePathRequested(suggested) { documentSaveDialog.selectedFile=suggested;documentSaveDialog.open() }
+            function onSavePathRequested(suggested) { documentSaveDialog.suggestedFile=suggested;documentSaveDialog.open() }
             function onSavePathDismissed() { documentSaveDialog.close() }
         }
     }

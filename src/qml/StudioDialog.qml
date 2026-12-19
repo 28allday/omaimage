@@ -195,7 +195,7 @@ C.Popup {
     FileDialog { id:openScript; nameFilters:["OmaImage JavaScript (*.omajs *.js)"]
         onAccepted:{const code=Automation.readScript(selectedFile);if(code)source.text=code} }
     FileDialog { id:openFrames; nameFilters:["OmaImage timeline (*.omaframes)"]; onAccepted:if (Timeline.load(selectedFile)) dlg.selectFrame(0) }
-    FileDialog { id:saveFrames; fileMode:FileDialog.SaveFile; defaultSuffix:"omaframes"; nameFilters:["OmaImage timeline (*.omaframes)"]
+    SaveFileDialog { id:saveFrames; defaultSuffix:"omaframes"; nameFilters:["OmaImage timeline (*.omaframes)"]
         onAccepted:Timeline.save(selectedFile) }
-    FileDialog { id:saveWebp; fileMode:FileDialog.SaveFile; defaultSuffix:"webp"; nameFilters:["WebP (*.webp)"]; onAccepted:Timeline.exportWebp(selectedFile) }
+    SaveFileDialog { id:saveWebp; defaultSuffix:"webp"; nameFilters:["WebP (*.webp)"]; onAccepted:Timeline.exportWebp(selectedFile) }
 }
